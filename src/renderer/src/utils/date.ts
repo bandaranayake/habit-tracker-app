@@ -10,6 +10,15 @@ export const startOfDay = (date: Date): Date => {
   return d
 }
 
+/**
+ * Parse a `"YYYY-MM-DD"` (or `"YYYY-MM-DD HH:MM:SS"`) string to local midnight of
+ * that calendar day, avoiding UTC-vs-local skew near midnight.
+ */
+export const parseLocalDay = (timestamp: string): Date => {
+  const [y, m, d] = timestamp.slice(0, 10).split('-').map(Number)
+  return new Date(y, (m || 1) - 1, d || 1)
+}
+
 export const formatDate = (date: Date): string => {
   const year = date.getFullYear()
   const month = String(date.getMonth() + 1).padStart(2, '0')

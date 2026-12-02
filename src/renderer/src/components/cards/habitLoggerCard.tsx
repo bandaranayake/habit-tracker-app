@@ -7,7 +7,8 @@ import {
   DateFormatPreference,
   HABIT_STATUS_COMPLETED,
   HABIT_STATUS_MISSED,
-  HABIT_STATUS_SKIPPED
+  HABIT_STATUS_SKIPPED,
+  isDailyHabit
 } from '@/utils/constant'
 import { formatDate, formatDisplayDate, weekKey } from '@/utils/date'
 
@@ -100,7 +101,7 @@ export const HabitLoggerCard = ({
                   const state = record?.state ?? 0
 
                   let weekProgress: string | null = null
-                  if (habit.target_per_week != null) {
+                  if (!isDailyHabit(habit.target_per_week)) {
                     const selectedWeek = weekKey(selectedDate, firstDayOfWeek)
                     const doneThisWeek = records.filter(
                       (r) =>

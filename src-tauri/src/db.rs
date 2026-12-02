@@ -67,12 +67,24 @@ pub fn init_schema(conn: &Connection) -> Result<(), AppError> {
       color TEXT NOT NULL,
       status INTEGER NOT NULL,
       weight REAL DEFAULT 1.0,
-      target_per_week INTEGER,
+      target_per_week INTEGER NOT NULL DEFAULT 7,
       sort_order INTEGER,
       current_streak INTEGER DEFAULT 0,
       longest_streak INTEGER DEFAULT 0,
       completion_rate REAL DEFAULT 0.0,
+      archived_at TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+
+    -- Effective-dated weights: the score is a cumulative ledger replayed from the
+    -- logs, so a weight change must apply from its date forward and never rewrite
+    -- points already earned. `habits.weight` caches the current (latest) value.
+    CREATE TABLE IF NOT EXISTS habit_weights (
+      habit_id INTEGER NOT NULL,
+      effective_from TEXT NOT NULL,
+      weight REAL NOT NULL,
+      PRIMARY KEY (habit_id, effective_from),
+      FOREIGN KEY (habit_id) REFERENCES habits(id) ON DELETE CASCADE
     );
 
     CREATE TABLE IF NOT EXISTS habit_logs (
@@ -105,7 +117,27 @@ pub fn init_schema(conn: &Connection) -> Result<(), AppError> {
             conn.execute_batch(&format!("ALTER TABLE habits ADD COLUMN {column} INTEGER;"))?;
         }
     }
-    conn.execute_batch("UPDATE habits SET sort_order = id WHERE sort_order IS NULL;")?;
+    if !columns.iter().any(|c| c == "archived_at") {
+        conn.execute_batch("ALTER TABLE habits ADD COLUMN archived_at TEXT;")?;
+    }
+    conn.execute_batch(
+        "UPDATE habits SET sort_order = id WHERE sort_order IS NULL;
+         -- `target_per_week` is now 1..7 with 7 = daily; NULL used to mean daily.
+         UPDATE habits SET target_per_week = 7 WHERE target_per_week IS NULL;",
+    )?;
+    // Seed the weight timeline for habits that predate `habit_weights`. Both source
+    // columns come from the base schema; the guard keeps this safe on a table that
+    // somehow lacks them rather than failing the whole init.
+    if ["created_at", "weight"]
+        .iter()
+        .all(|c| columns.iter().any(|existing| existing == c))
+    {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO habit_weights (habit_id, effective_from, weight)
+               SELECT id, date(created_at), COALESCE(weight, 1.0) FROM habits
+               WHERE id NOT IN (SELECT habit_id FROM habit_weights);",
+        )?;
+    }
     Ok(())
 }
 
@@ -180,7 +212,7 @@ mod tests {
         .unwrap();
         init_schema(&conn).unwrap();
 
-        for t in ["habit_logs", "habits", "settings"] {
+        for t in ["habit_logs", "habit_weights", "habits", "settings"] {
             assert!(table_names(&conn).iter().any(|n| n == t), "missing {t}");
         }
         // Backfill set sort_order from id.
@@ -203,12 +235,49 @@ mod tests {
         )
         .unwrap();
         init_schema(&conn).unwrap();
-        let (target, sort): (Option<i64>, i64) = conn
-            .query_row("SELECT target_per_week, sort_order FROM habits", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+        // A legacy NULL target now reads back as 7 (daily).
+        let (target, sort, archived): (i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT target_per_week, sort_order, archived_at FROM habits",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .unwrap();
-        assert_eq!((target, sort), (None, 1));
+        assert_eq!((target, sort, archived), (7, 1, None));
+    }
+
+    #[test]
+    fn init_schema_seeds_the_weight_timeline_once() {
+        let (_dir, path) = temp_db();
+        let conn = open_with_key(&path, "k").unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO habits (name, color, status, weight) VALUES ('h', 'c', 1, 2.5)",
+            [],
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+        // A later weight change must not be overwritten by a re-run of init.
+        conn.execute(
+            "INSERT INTO habit_weights (habit_id, effective_from, weight)
+             SELECT id, '2099-06-01', 4.0 FROM habits",
+            [],
+        )
+        .unwrap();
+        init_schema(&conn).unwrap();
+
+        let mut stmt = conn
+            .prepare("SELECT effective_from, weight FROM habit_weights ORDER BY effective_from")
+            .unwrap();
+        let rows: Vec<(String, f64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].1, 2.5);
+        assert_eq!(rows[0].0.len(), "YYYY-MM-DD".len());
+        assert_eq!(rows[1], ("2099-06-01".to_string(), 4.0));
     }
 
     #[test]
