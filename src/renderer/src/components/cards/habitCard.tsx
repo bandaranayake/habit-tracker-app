@@ -15,11 +15,19 @@ import {
   AlertDialogTrigger
 } from '@/components/ui/alert-dialog'
 import { Habit } from '@/interfaces/habit'
-import { HABIT_COLORS, HABIT_TARGET_OPTIONS, HABIT_WEIGHTS } from '@/utils/constant'
+import {
+  HABIT_COLORS,
+  HABIT_TARGET_OPTIONS,
+  HABIT_WEIGHT_MAX,
+  HABIT_WEIGHT_MIN,
+  HABIT_WEIGHT_STEP,
+  clampWeight,
+  isDailyHabit
+} from '@/utils/constant'
 
 /** Streaks are counted in days for daily habits and in weeks for weekly goals. */
 const streakUnit = (habit: Habit, count: number): string => {
-  const unit = habit.target_per_week == null ? 'day' : 'week'
+  const unit = isDailyHabit(habit.target_per_week) ? 'day' : 'week'
   return count === 1 ? unit : `${unit}s`
 }
 
@@ -28,7 +36,7 @@ interface HabitCardProps {
   removeHabit: (id: number) => void
   archiveHabit: (id: number) => void
   setHabitWeight: (id: number, weight: number) => void
-  setHabitTarget: (id: number, targetPerWeek: number | null) => void
+  setHabitTarget: (id: number, targetPerWeek: number) => void
   editHabit: (id: number, name: string, color: string) => void
   /** Hand-rolled HTML5 drag-and-drop reordering, driven by the parent list. */
   isDragging: boolean
@@ -52,6 +60,8 @@ export const HabitCard = ({
   const [isEditing, setIsEditing] = useState(false)
   const [draftName, setDraftName] = useState(habit.name)
   const [draftColor, setDraftColor] = useState(habit.color)
+  // The weight box is free text while being typed, and is clamped on commit.
+  const [draftWeight, setDraftWeight] = useState(String(habit.weight))
   // The row is only draggable while the grip handle is held, so the inline
   // selects and buttons keep working normally.
   const [dragEnabled, setDragEnabled] = useState(false)
@@ -63,6 +73,12 @@ export const HabitCard = ({
   }
 
   const cancelEditing = (): void => setIsEditing(false)
+
+  const commitWeight = (): void => {
+    const weight = clampWeight(Number(draftWeight))
+    setDraftWeight(String(weight))
+    if (weight !== habit.weight) setHabitWeight(habit.id, weight)
+  }
 
   const saveEditing = (): void => {
     const name = draftName.trim()
@@ -157,14 +173,12 @@ export const HabitCard = ({
               Goal:
               <select
                 className="bg-transparent border rounded px-1 py-0.5 text-foreground"
-                value={habit.target_per_week ?? ''}
-                onChange={(e) =>
-                  setHabitTarget(habit.id, e.target.value === '' ? null : Number(e.target.value))
-                }
+                value={habit.target_per_week}
+                onChange={(e) => setHabitTarget(habit.id, Number(e.target.value))}
                 title="How often you aim to complete this habit"
               >
                 {HABIT_TARGET_OPTIONS.map((opt) => (
-                  <option key={opt.label} value={opt.value ?? ''}>
+                  <option key={opt.label} value={opt.value}>
                     {opt.label}
                   </option>
                 ))}
@@ -172,18 +186,21 @@ export const HabitCard = ({
             </label>
             <label className="flex items-center gap-1">
               Weight:
-              <select
-                className="bg-transparent border rounded px-1 py-0.5 text-foreground"
-                value={habit.weight}
-                onChange={(e) => setHabitWeight(habit.id, Number(e.target.value))}
-                title="How much this habit counts toward your overall score"
-              >
-                {HABIT_WEIGHTS.map((w) => (
-                  <option key={w} value={w}>
-                    {w}
-                  </option>
-                ))}
-              </select>
+              <input
+                type="number"
+                className="w-16 bg-transparent border rounded px-1 py-0.5 text-foreground"
+                value={draftWeight}
+                min={HABIT_WEIGHT_MIN}
+                max={HABIT_WEIGHT_MAX}
+                step={HABIT_WEIGHT_STEP}
+                onChange={(e) => setDraftWeight(e.target.value)}
+                onBlur={commitWeight}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitWeight()
+                  if (e.key === 'Escape') setDraftWeight(String(habit.weight))
+                }}
+                title={`How much this habit counts toward your score (${HABIT_WEIGHT_MIN}-${HABIT_WEIGHT_MAX}). Applies from today on.`}
+              />
             </label>
           </div>
         </div>
@@ -196,7 +213,7 @@ export const HabitCard = ({
             title={`${habit.current_streak}-${streakUnit(habit, habit.current_streak)} streak`}
           >
             🔥 {habit.current_streak}
-            {habit.target_per_week == null ? '' : 'w'}
+            {isDailyHabit(habit.target_per_week) ? '' : 'w'}
           </Badge>
         )}
         <Button

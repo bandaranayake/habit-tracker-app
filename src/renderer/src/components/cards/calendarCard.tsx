@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Habit } from '@/interfaces/habit'
 import { HabitLog } from '@/interfaces/habitLog'
-import { HABIT_STATUS_COMPLETED, HABIT_STATUS_SKIPPED } from '@/utils/constant'
+import { HABIT_STATUS_COMPLETED, HABIT_STATUS_SKIPPED, isDailyHabit } from '@/utils/constant'
 import {
   formatDate,
   getDaysInMonth,
@@ -51,7 +51,7 @@ export const CalendarCard = ({
     // A weekly-goal habit is only "expected" on a given day if it was logged
     // that day; its untouched off days should not make the day look incomplete.
     const total = habits.filter(
-      (h) => h.target_per_week == null || dayRecords.some((r) => r.habit_id === h.id)
+      (h) => isDailyHabit(h.target_per_week) || dayRecords.some((r) => r.habit_id === h.id)
     ).length
     return { completed, total }
   }

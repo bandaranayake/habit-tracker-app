@@ -2,6 +2,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { Habit } from '@/interfaces/habit'
 import type { HabitLog } from '@/interfaces/habitLog'
+import type { HabitWeight } from '@/interfaces/habitWeight'
 
 export interface DbResult {
   success: boolean
@@ -25,6 +26,7 @@ export const errorMessage = (err: unknown, fallback: string): string => {
 export const habitAPI = {
   getAllHabits: (): Promise<Habit[]> => invoke<Habit[]>('get_all_habits'),
   getAllHabitLogs: (): Promise<HabitLog[]> => invoke<HabitLog[]>('get_all_habit_logs'),
+  getAllHabitWeights: (): Promise<HabitWeight[]> => invoke<HabitWeight[]>('get_all_habit_weights'),
   addHabit: (name: string, color: string): Promise<number> =>
     invoke<number>('add_habit', { name, color }),
   updateHabit: (
@@ -39,9 +41,10 @@ export const habitAPI = {
       longestStreak: longest_streak,
       completionRate: completion_rate
     }),
-  setHabitWeight: (habitId: number, weight: number): Promise<void> =>
-    invoke<void>('set_habit_weight', { habitId, weight }),
-  setHabitTarget: (habitId: number, targetPerWeek: number | null): Promise<void> =>
+  /** `effectiveFrom` is a `"YYYY-MM-DD"` date; the weight applies from then on. */
+  setHabitWeight: (habitId: number, weight: number, effectiveFrom: string): Promise<void> =>
+    invoke<void>('set_habit_weight', { habitId, weight, effectiveFrom }),
+  setHabitTarget: (habitId: number, targetPerWeek: number): Promise<void> =>
     invoke<void>('set_habit_target', { habitId, targetPerWeek }),
   updateHabitDetails: (habitId: number, name: string, color: string): Promise<void> =>
     invoke<void>('update_habit_details', { habitId, name, color }),

@@ -2,22 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BarChart3, Settings as SettingsIcon } from 'lucide-react'
 import { CardHeader, CardTitle, Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
-import { getAdjacentMonth } from './utils/date'
+import { formatDate, getAdjacentMonth } from './utils/date'
 import {
   HABIT_ACTIVE,
   HABIT_ARCHIVED,
   HABIT_COLORS,
-  HABIT_STATUS_COMPLETED
+  HABIT_STATUS_COMPLETED,
+  clampWeight
 } from './utils/constant'
 import { HabitLog } from './interfaces/habitLog'
 import { Habit } from './interfaces/habit'
+import { HabitWeight } from './interfaces/habitWeight'
 import { LoadingSpinner } from '@/components/ui/loadingSpinner'
-import {
-  calculateCompletionRate,
-  calculateStreak,
-  calculateTotalScores,
-  getLongestStreak
-} from './utils/math'
+import { calculateCompletionRate, calculateStreak, getLongestStreak } from './utils/math'
+import { calculateTotalScores } from './utils/score'
 import { HabitCard } from '@/components/cards/habitCard'
 import { AddHabitCard } from '@/components/cards/addHabitCard'
 import { ArchivedHabitsCard } from '@/components/cards/archivedHabitsCard'
@@ -71,6 +69,7 @@ function AuthenticatedApp(): JSX.Element {
   const [view, setView] = useState<View>('home')
   const [habits, setHabits] = useState<Habit[]>([])
   const [records, setRecords] = useState<HabitLog[]>([])
+  const [weights, setWeights] = useState<HabitWeight[]>([])
   const [chartData, setChartData] = useState<ChartData[]>([])
   const [newHabitName, setNewHabitName] = useState<string>('')
   const [currentDate, setCurrentDate] = useState(new Date())
@@ -88,9 +87,10 @@ function AuthenticatedApp(): JSX.Element {
     setIsLoading(true)
     setLoadError(null)
     try {
-      const [loadedHabits, loadedLogs] = await Promise.all([
+      const [loadedHabits, loadedLogs, loadedWeights] = await Promise.all([
         habitAPI.getAllHabits(),
-        habitAPI.getAllHabitLogs()
+        habitAPI.getAllHabitLogs(),
+        habitAPI.getAllHabitWeights()
       ])
 
       // Reconcile the denormalized caches against the source-of-truth logs and
@@ -107,6 +107,7 @@ function AuthenticatedApp(): JSX.Element {
       )
 
       setRecords(loadedLogs)
+      setWeights(loadedWeights)
       setHabits(reconciled)
     } catch (error) {
       console.error(error)
@@ -122,9 +123,11 @@ function AuthenticatedApp(): JSX.Element {
 
   useEffect(() => {
     if (!isLoading && !loadError) {
-      setChartData(calculateTotalScores(activeHabits, records))
+      // Archived habits stay in the score: their ledger is frozen at the archive
+      // date rather than erased from history.
+      setChartData(calculateTotalScores(habits, records, weights, firstDayOfWeek))
     }
-  }, [isLoading, loadError, records, activeHabits])
+  }, [isLoading, loadError, records, habits, weights, firstDayOfWeek])
 
   // Clear a still-running undo timer if the component goes away.
   useEffect(() => {
@@ -197,7 +200,12 @@ function AuthenticatedApp(): JSX.Element {
   }
 
   const archiveHabit = (habitId: number): void => {
-    setHabits((prev) => prev.map((h) => (h.id === habitId ? { ...h, status: HABIT_ARCHIVED } : h)))
+    const archivedAt = formatDate(new Date())
+    setHabits((prev) =>
+      prev.map((h) =>
+        h.id === habitId ? { ...h, status: HABIT_ARCHIVED, archived_at: archivedAt } : h
+      )
+    )
     habitAPI.archiveHabit(habitId).catch((error) => {
       console.error(error)
       loadHabits()
@@ -205,7 +213,9 @@ function AuthenticatedApp(): JSX.Element {
   }
 
   const unarchiveHabit = (habitId: number): void => {
-    setHabits((prev) => prev.map((h) => (h.id === habitId ? { ...h, status: HABIT_ACTIVE } : h)))
+    setHabits((prev) =>
+      prev.map((h) => (h.id === habitId ? { ...h, status: HABIT_ACTIVE, archived_at: null } : h))
+    )
     habitAPI.unarchiveHabit(habitId).catch((error) => {
       console.error(error)
       loadHabits()
@@ -241,15 +251,23 @@ function AuthenticatedApp(): JSX.Element {
     })
   }
 
-  const setHabitWeight = (habitId: number, weight: number): void => {
+  // A weight change applies from today forward; points already earned keep the
+  // weight they were earned at.
+  const setHabitWeight = (habitId: number, rawWeight: number): void => {
+    const weight = clampWeight(rawWeight)
+    const effectiveFrom = formatDate(new Date())
     setHabits((prev) => prev.map((h) => (h.id === habitId ? { ...h, weight } : h)))
-    habitAPI.setHabitWeight(habitId, weight).catch((error) => {
+    setWeights((prev) => [
+      ...prev.filter((w) => !(w.habit_id === habitId && w.effective_from === effectiveFrom)),
+      { habit_id: habitId, effective_from: effectiveFrom, weight }
+    ])
+    habitAPI.setHabitWeight(habitId, weight, effectiveFrom).catch((error) => {
       console.error(error)
       loadHabits()
     })
   }
 
-  const setHabitTarget = (habitId: number, targetPerWeek: number | null): void => {
+  const setHabitTarget = (habitId: number, targetPerWeek: number): void => {
     // Changing the goal changes how streaks/score are measured, so recompute
     // this habit's cached stats from its logs.
     setHabits((prev) =>
@@ -453,10 +471,11 @@ function AuthenticatedApp(): JSX.Element {
               </div>
               <div className="mt-12">
                 <BarChart
-                  title={'Habit Scores'}
-                  description="Overview of your habit scores for the current year"
+                  title={'Habit Score'}
+                  description="Form over the trailing 30 days, with lifetime points, for the current year"
                   chartData={chartData}
                   score={chartData.at(-1)?.score ?? 0}
+                  ledger={chartData.at(-1)?.ledger ?? 0}
                 />
               </div>
             </div>

@@ -45,13 +45,21 @@ export interface Habit {
   name: string
   color: string
   status: number // 1 active, 2 archived (0 = deleted is never returned)
-  weight: number
-  target_per_week: number | null // null = daily habit
+  weight: number // the CURRENT weight; the timeline is in habit_weights
+  target_per_week: number // 1..7 required completions per week; 7 = daily
   sort_order: number
   current_streak: number
   longest_streak: number
   completion_rate: number
+  archived_at: string | null // 'YYYY-MM-DD' the habit was archived on
   created_at: string // SQLite CURRENT_TIMESTAMP text, 'YYYY-MM-DD HH:MM:SS' (UTC)
+}
+
+// get_all_habit_weights row: every column of `habit_weights`
+export interface HabitWeight {
+  habit_id: number
+  effective_from: string // 'YYYY-MM-DD'; this weight applies from here on
+  weight: number
 }
 
 // get_all_habit_logs row: every column of `habit_logs` (SELECT *)
@@ -114,18 +122,19 @@ The throttle counter is in-memory managed state, starts at 0 on every launch, an
 
 All of these require an unlocked DB (otherwise `Locked`). They return `Result<T, AppError>`.
 
-| Command                | Args (JS)                                                                                   | Returns   | SQL (exact semantics)                                                                                                                                                          | Replaces               |
-| ---------------------- | ------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------- |
-| `get_all_habits`       | none                                                                                        | `Habit[]` | `SELECT * FROM habits WHERE status IN (1, 2) ORDER BY sort_order ASC, id ASC`                                                                                                  | `get-all-habits`       |
-| `add_habit`            | `{ name: string, color: string }`                                                           | `number`  | `next = SELECT COALESCE(MAX(sort_order), 0) + 1 FROM habits`, then `INSERT INTO habits (name, color, status, sort_order) VALUES (?, ?, 1, next)`. Returns `last_insert_rowid`. | `add-habit`            |
-| `update_habit`         | `{ habitId: number, currentStreak: number, longestStreak: number, completionRate: number }` | `void`    | `UPDATE habits SET current_streak = ?, longest_streak = ?, completion_rate = ? WHERE id = ?`                                                                                   | `update-habit`         |
-| `set_habit_weight`     | `{ habitId: number, weight: number }`                                                       | `void`    | `UPDATE habits SET weight = ? WHERE id = ?`                                                                                                                                    | `set-habit-weight`     |
-| `set_habit_target`     | `{ habitId: number, targetPerWeek: number \| null }`                                        | `void`    | `UPDATE habits SET target_per_week = ? WHERE id = ?` (`null` → SQL NULL)                                                                                                       | `set-habit-target`     |
-| `update_habit_details` | `{ habitId: number, name: string, color: string }`                                          | `void`    | `UPDATE habits SET name = ?, color = ? WHERE id = ?`                                                                                                                           | `update-habit-details` |
-| `remove_habit`         | `{ habitId: number }`                                                                       | `void`    | In **one transaction**: `UPDATE habits SET status = 0 WHERE id = ?` and `UPDATE habit_logs SET status = 0 WHERE habit_id = ?` (soft delete)                                    | `remove-habit`         |
-| `reorder_habits`       | `{ orderedIds: number[] }`                                                                  | `void`    | In **one transaction**: for each `(index, id)`: `UPDATE habits SET sort_order = index WHERE id = id` (index is 0-based)                                                        | `reorder-habits`       |
-| `archive_habit`        | `{ habitId: number }`                                                                       | `void`    | `UPDATE habits SET status = 2 WHERE id = ?` (logs untouched)                                                                                                                   | `archive-habit`        |
-| `unarchive_habit`      | `{ habitId: number }`                                                                       | `void`    | `UPDATE habits SET status = 1 WHERE id = ?`                                                                                                                                    | `unarchive-habit`      |
+| Command                 | Args (JS)                                                                                   | Returns         | SQL (exact semantics)                                                                                                                                                                                                                                                                                                                                                                 | Replaces               |
+| ----------------------- | ------------------------------------------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| `get_all_habits`        | none                                                                                        | `Habit[]`       | `SELECT * FROM habits WHERE status IN (1, 2) ORDER BY sort_order ASC, id ASC`                                                                                                                                                                                                                                                                                                         | `get-all-habits`       |
+| `get_all_habit_weights` | none                                                                                        | `HabitWeight[]` | `SELECT habit_id, effective_from, weight FROM habit_weights ORDER BY habit_id ASC, effective_from ASC`                                                                                                                                                                                                                                                                                | _new (score v2)_       |
+| `add_habit`             | `{ name: string, color: string }`                                                           | `number`        | In **one transaction**: `next = SELECT COALESCE(MAX(sort_order), 0) + 1 FROM habits`, `INSERT INTO habits (name, color, status, sort_order, target_per_week) VALUES (?, ?, 1, next, 7)`, then open the weight timeline with `INSERT INTO habit_weights (habit_id, effective_from, weight) SELECT id, date(created_at), weight FROM habits WHERE id = ?`. Returns `last_insert_rowid`. | `add-habit`            |
+| `update_habit`          | `{ habitId: number, currentStreak: number, longestStreak: number, completionRate: number }` | `void`          | `UPDATE habits SET current_streak = ?, longest_streak = ?, completion_rate = ? WHERE id = ?`                                                                                                                                                                                                                                                                                          | `update-habit`         |
+| `set_habit_weight`      | `{ habitId: number, weight: number, effectiveFrom: string }`                                | `void`          | In **one transaction**: upsert the step (`INSERT INTO habit_weights ... ON CONFLICT(habit_id, effective_from) DO UPDATE SET weight = excluded.weight`), then refresh the cache to the **latest** step (`UPDATE habits SET weight = (SELECT weight FROM habit_weights WHERE habit_id = ?1 ORDER BY effective_from DESC LIMIT 1) WHERE id = ?1`)                                        | `set-habit-weight`     |
+| `set_habit_target`      | `{ habitId: number, targetPerWeek: number }`                                                | `void`          | `UPDATE habits SET target_per_week = ? WHERE id = ?` (1..7; 7 = daily)                                                                                                                                                                                                                                                                                                                | `set-habit-target`     |
+| `update_habit_details`  | `{ habitId: number, name: string, color: string }`                                          | `void`          | `UPDATE habits SET name = ?, color = ? WHERE id = ?`                                                                                                                                                                                                                                                                                                                                  | `update-habit-details` |
+| `remove_habit`          | `{ habitId: number }`                                                                       | `void`          | In **one transaction**: `UPDATE habits SET status = 0 WHERE id = ?` and `UPDATE habit_logs SET status = 0 WHERE habit_id = ?` (soft delete)                                                                                                                                                                                                                                           | `remove-habit`         |
+| `reorder_habits`        | `{ orderedIds: number[] }`                                                                  | `void`          | In **one transaction**: for each `(index, id)`: `UPDATE habits SET sort_order = index WHERE id = id` (index is 0-based)                                                                                                                                                                                                                                                               | `reorder-habits`       |
+| `archive_habit`         | `{ habitId: number }`                                                                       | `void`          | `UPDATE habits SET status = 2, archived_at = date('now', 'localtime') WHERE id = ?` (logs untouched)                                                                                                                                                                                                                                                                                  | `archive-habit`        |
+| `unarchive_habit`       | `{ habitId: number }`                                                                       | `void`          | `UPDATE habits SET status = 1, archived_at = NULL WHERE id = ?`                                                                                                                                                                                                                                                                                                                       | `unarchive-habit`      |
 
 ### Habit logs
 
@@ -143,7 +152,19 @@ All of these require an unlocked DB (otherwise `Locked`). They return `Result<T,
 
 ### Schema (run on create and unlock, idempotent)
 
-This is the exact DDL from `src/main/db.ts` `initSchema`: the three `CREATE TABLE IF NOT EXISTS` statements (`habits`, `habit_logs`, `settings`). Then, if `habits` lacks `target_per_week` or `sort_order`, run `ALTER TABLE habits ADD COLUMN target_per_week INTEGER` / `... sort_order INTEGER`. Then run `UPDATE habits SET sort_order = id WHERE sort_order IS NULL`. Copy the DDL verbatim. Don't add a migration system.
+Four `CREATE TABLE IF NOT EXISTS` statements: `habits`, `habit_logs`, `settings` (the Electron DDL from `src/main/db.ts` `initSchema`, with `target_per_week INTEGER NOT NULL DEFAULT 7` and `archived_at TEXT` added to `habits`) and `habit_weights`:
+
+```sql
+CREATE TABLE IF NOT EXISTS habit_weights (
+  habit_id INTEGER NOT NULL,
+  effective_from TEXT NOT NULL,
+  weight REAL NOT NULL,
+  PRIMARY KEY (habit_id, effective_from),
+  FOREIGN KEY (habit_id) REFERENCES habits(id) ON DELETE CASCADE
+);
+```
+
+Then the backfill, in order: add `target_per_week` / `sort_order` (`INTEGER`) and `archived_at` (`TEXT`) to `habits` if missing; `UPDATE habits SET sort_order = id WHERE sort_order IS NULL`; `UPDATE habits SET target_per_week = 7 WHERE target_per_week IS NULL` (NULL used to mean daily); and, when `habits` has both `created_at` and `weight`, seed one weight step per habit that has none (`INSERT OR IGNORE ... SELECT id, date(created_at), COALESCE(weight, 1.0) FROM habits WHERE id NOT IN (SELECT habit_id FROM habit_weights)`). Don't add a migration system.
 
 ## Events
 
@@ -159,4 +180,5 @@ None. The Electron app sends no main → renderer messages.
 
 - 2026-10-08: initial contract from the Electron preload bridge (19 commands, 0 events). Affects T03–T09.
 - 2026-10-08: the DB engine switched from SQLCipher (vendored OpenSSL) to SQLite3 Multiple Ciphers, and the opening sequence now sets `PRAGMA cipher = 'sqlcipher'` before the key, exactly like Electron. Reason: the vendored OpenSSL build needs a Windows-native perl that isn't available (T04, first attempt). Affects T04–T06.
+- 2026-12-02: score v2. `habits.target_per_week` is now `NOT NULL` 1..7 (7 = daily) instead of nullable, `habits.archived_at` records the day the score stops tracking a habit, and the new `habit_weights` table holds effective-dated weights so a weight change does not rewrite points already earned. Adds `get_all_habit_weights`; `set_habit_weight` takes `effectiveFrom`; `set_habit_target` no longer accepts `null`; `archive_habit` / `unarchive_habit` maintain `archived_at`. Affects the renderer's `utils/score.ts`.
 - 2026-10-08: the `main` window sets `dragDropEnabled: false`. With Tauri's default (`true`), WebView2's drag-drop handler is replaced and HTML5 drag-to-reorder of habits stops working on Windows. Found by the user's manual test. Affects T13.

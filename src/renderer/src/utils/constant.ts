@@ -19,13 +19,29 @@ export const HABIT_COLORS = [
   'bg-indigo-500'
 ]
 
-// Selectable relative importance of a habit, used by the score algorithm.
-export const HABIT_WEIGHTS = [0.5, 1, 1.5, 2, 3]
+// --- Score inputs ----------------------------------------------------------
 
-// Selectable per-habit weekly goal. `null` is a daily habit (expected every day);
-// 1-6 means "complete this N times per week", and off days are not penalised.
-export const HABIT_TARGET_OPTIONS: { value: number | null; label: string }[] = [
-  { value: null, label: 'Daily' },
+/** Relative importance of a habit: a free numeric input, clamped to this range. */
+export const HABIT_WEIGHT_MIN = 0.1
+export const HABIT_WEIGHT_MAX = 5
+export const HABIT_WEIGHT_STEP = 0.1
+
+/** Round to the weight step and clamp to the allowed range. Invalid input -> 1. */
+export const clampWeight = (weight: number): number => {
+  if (!Number.isFinite(weight)) return 1
+  const stepped = Math.round(weight / HABIT_WEIGHT_STEP) * HABIT_WEIGHT_STEP
+  const clamped = Math.min(HABIT_WEIGHT_MAX, Math.max(HABIT_WEIGHT_MIN, stepped))
+  // The step is 0.1, so one decimal is exact; this clears float noise.
+  return Math.round(clamped * 10) / 10
+}
+
+/** A daily habit: the target is every day of the week. */
+export const DAILY_TARGET_PER_WEEK = 7
+
+// Selectable per-habit weekly goal, 1-7 required completions per week. `7` is a
+// daily habit; below that, off days are not penalised.
+export const HABIT_TARGET_OPTIONS: { value: number; label: string }[] = [
+  { value: 7, label: 'Daily' },
   { value: 1, label: '1×/week' },
   { value: 2, label: '2×/week' },
   { value: 3, label: '3×/week' },
@@ -35,8 +51,12 @@ export const HABIT_TARGET_OPTIONS: { value: number | null; label: string }[] = [
 ]
 
 /** Short label for a habit's goal, e.g. `"3×/week"` or `"Daily"`. */
-export const formatTarget = (targetPerWeek: number | null): string =>
-  targetPerWeek == null ? 'Daily' : `${targetPerWeek}×/week`
+export const formatTarget = (targetPerWeek: number): string =>
+  targetPerWeek >= DAILY_TARGET_PER_WEEK ? 'Daily' : `${targetPerWeek}×/week`
+
+/** Whether a habit is expected every day (as opposed to having a weekly goal). */
+export const isDailyHabit = (targetPerWeek: number): boolean =>
+  targetPerWeek >= DAILY_TARGET_PER_WEEK
 
 // --- App preferences (persisted in the `settings` key/value table) ---------
 

@@ -16,14 +16,30 @@ pub struct Habit {
     pub name: String,
     pub color: String,
     pub status: i64,
+    /// The habit's *current* weight; the full timeline lives in `habit_weights`.
     pub weight: f64,
-    pub target_per_week: Option<i64>,
+    /// Required completions per week, 1..7. `7` is a daily habit.
+    pub target_per_week: i64,
     pub sort_order: i64,
     pub current_streak: i64,
     pub longest_streak: i64,
     pub completion_rate: f64,
+    /// `YYYY-MM-DD` the habit was archived on; the score stops tracking it then.
+    pub archived_at: Option<String>,
     pub created_at: String,
 }
+
+/// One step in a habit's weight timeline: the weight that applies from
+/// `effective_from` (a `YYYY-MM-DD` date) until the next step.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct HabitWeight {
+    pub habit_id: i64,
+    pub effective_from: String,
+    pub weight: f64,
+}
+
+/// The default target for a new habit: daily.
+const DEFAULT_TARGET_PER_WEEK: i64 = 7;
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct HabitLog {
@@ -43,12 +59,24 @@ fn habit_from_row(row: &Row) -> rusqlite::Result<Habit> {
         color: row.get("color")?,
         status: row.get("status")?,
         weight: row.get("weight")?,
-        target_per_week: row.get("target_per_week")?,
+        // Defensive: a legacy row that escaped the init backfill reads as daily.
+        target_per_week: row
+            .get::<_, Option<i64>>("target_per_week")?
+            .unwrap_or(DEFAULT_TARGET_PER_WEEK),
         sort_order: row.get("sort_order")?,
         current_streak: row.get("current_streak")?,
         longest_streak: row.get("longest_streak")?,
         completion_rate: row.get("completion_rate")?,
+        archived_at: row.get("archived_at")?,
         created_at: row.get("created_at")?,
+    })
+}
+
+fn habit_weight_from_row(row: &Row) -> rusqlite::Result<HabitWeight> {
+    Ok(HabitWeight {
+        habit_id: row.get("habit_id")?,
+        effective_from: row.get("effective_from")?,
+        weight: row.get("weight")?,
     })
 }
 
@@ -75,17 +103,37 @@ pub fn q_get_all_habit_logs(conn: &Connection) -> Result<Vec<HabitLog>, AppError
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-pub fn q_add_habit(conn: &Connection, name: &str, color: &str) -> Result<i64, AppError> {
-    let next: i64 = conn.query_row(
+pub fn q_get_all_habit_weights(conn: &Connection) -> Result<Vec<HabitWeight>, AppError> {
+    let mut stmt = conn.prepare(
+        "SELECT habit_id, effective_from, weight FROM habit_weights \
+         ORDER BY habit_id ASC, effective_from ASC",
+    )?;
+    let rows = stmt.query_map([], habit_weight_from_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+pub fn q_add_habit(conn: &mut Connection, name: &str, color: &str) -> Result<i64, AppError> {
+    let tx = conn.transaction()?;
+    let next: i64 = tx.query_row(
         "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM habits",
         [],
         |r| r.get(0),
     )?;
-    conn.execute(
-        "INSERT INTO habits (name, color, status, sort_order) VALUES (?, ?, 1, ?)",
-        params![name, color, next],
+    tx.execute(
+        "INSERT INTO habits (name, color, status, sort_order, target_per_week) \
+         VALUES (?, ?, 1, ?, ?)",
+        params![name, color, next, DEFAULT_TARGET_PER_WEEK],
     )?;
-    Ok(conn.last_insert_rowid())
+    let id = tx.last_insert_rowid();
+    // Open the weight timeline on the creation date so the ledger has a weight
+    // for every day the habit could be logged.
+    tx.execute(
+        "INSERT INTO habit_weights (habit_id, effective_from, weight) \
+         SELECT id, date(created_at), weight FROM habits WHERE id = ?",
+        [id],
+    )?;
+    tx.commit()?;
+    Ok(id)
 }
 
 pub fn q_update_habit(
@@ -102,18 +150,37 @@ pub fn q_update_habit(
     Ok(())
 }
 
-pub fn q_set_habit_weight(conn: &Connection, habit_id: i64, weight: f64) -> Result<(), AppError> {
-    conn.execute(
-        "UPDATE habits SET weight = ? WHERE id = ?",
-        params![weight, habit_id],
+/// Record `weight` from `effective_from` onward and refresh the cached current
+/// weight. Points already earned before that date keep the weight they were
+/// earned at.
+pub fn q_set_habit_weight(
+    conn: &mut Connection,
+    habit_id: i64,
+    weight: f64,
+    effective_from: &str,
+) -> Result<(), AppError> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO habit_weights (habit_id, effective_from, weight) VALUES (?, ?, ?) \
+         ON CONFLICT(habit_id, effective_from) DO UPDATE SET weight = excluded.weight",
+        params![habit_id, effective_from, weight],
     )?;
+    // The cache is the latest step, which is not necessarily the one just written.
+    tx.execute(
+        "UPDATE habits SET weight = (
+           SELECT weight FROM habit_weights WHERE habit_id = ?1
+           ORDER BY effective_from DESC LIMIT 1
+         ) WHERE id = ?1",
+        [habit_id],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
 pub fn q_set_habit_target(
     conn: &Connection,
     habit_id: i64,
-    target_per_week: Option<i64>,
+    target_per_week: i64,
 ) -> Result<(), AppError> {
     conn.execute(
         "UPDATE habits SET target_per_week = ? WHERE id = ?",
@@ -172,9 +239,14 @@ pub fn q_reorder_habits(conn: &mut Connection, ordered_ids: &[i64]) -> Result<()
     Ok(())
 }
 
+/// Set a habit's lifecycle status. Archiving (`2`) stamps `archived_at` with
+/// today's local date, which is where the score stops tracking the habit;
+/// re-activating (`1`) clears it so tracking resumes.
 pub fn q_set_habit_status(conn: &Connection, habit_id: i64, status: i64) -> Result<(), AppError> {
     conn.execute(
-        "UPDATE habits SET status = ? WHERE id = ?",
+        "UPDATE habits SET status = ?1, \
+         archived_at = CASE WHEN ?1 = 2 THEN date('now', 'localtime') ELSE NULL END \
+         WHERE id = ?2",
         params![status, habit_id],
     )?;
     Ok(())
@@ -206,6 +278,11 @@ pub fn get_all_habit_logs(db: State<'_, Db>) -> Result<Vec<HabitLog>, AppError> 
 }
 
 #[tauri::command]
+pub fn get_all_habit_weights(db: State<'_, Db>) -> Result<Vec<HabitWeight>, AppError> {
+    db.with_conn(|c| q_get_all_habit_weights(c))
+}
+
+#[tauri::command]
 pub fn add_habit(db: State<'_, Db>, name: String, color: String) -> Result<i64, AppError> {
     db.with_conn(|c| q_add_habit(c, &name, &color))
 }
@@ -222,15 +299,20 @@ pub fn update_habit(
 }
 
 #[tauri::command]
-pub fn set_habit_weight(db: State<'_, Db>, habit_id: i64, weight: f64) -> Result<(), AppError> {
-    db.with_conn(|c| q_set_habit_weight(c, habit_id, weight))
+pub fn set_habit_weight(
+    db: State<'_, Db>,
+    habit_id: i64,
+    weight: f64,
+    effective_from: String,
+) -> Result<(), AppError> {
+    db.with_conn(|c| q_set_habit_weight(c, habit_id, weight, &effective_from))
 }
 
 #[tauri::command]
 pub fn set_habit_target(
     db: State<'_, Db>,
     habit_id: i64,
-    target_per_week: Option<i64>,
+    target_per_week: i64,
 ) -> Result<(), AppError> {
     db.with_conn(|c| q_set_habit_target(c, habit_id, target_per_week))
 }
@@ -307,9 +389,9 @@ mod tests {
 
     #[test]
     fn add_habit_increments_id_and_sort_order() {
-        let (_d, conn) = temp_conn();
-        let a = q_add_habit(&conn, "a", "red").unwrap();
-        let b = q_add_habit(&conn, "b", "blue").unwrap();
+        let (_d, mut conn) = temp_conn();
+        let a = q_add_habit(&mut conn, "a", "red").unwrap();
+        let b = q_add_habit(&mut conn, "b", "blue").unwrap();
         assert!(b > a);
         let habits = q_get_all_habits(&conn).unwrap();
         assert_eq!(
@@ -317,19 +399,24 @@ mod tests {
             [1, 2]
         );
         let h = &habits[0];
-        assert_eq!((h.status, h.weight, h.target_per_week), (1, 1.0, None));
+        assert_eq!((h.status, h.weight, h.target_per_week), (1, 1.0, 7));
         assert_eq!((h.current_streak, h.longest_streak), (0, 0));
-        assert_eq!(h.completion_rate, 0.0);
+        assert_eq!((h.completion_rate, h.archived_at.as_deref()), (0.0, None));
         assert_eq!(h.created_at.len(), "YYYY-MM-DD HH:MM:SS".len());
+        // Every new habit opens its weight timeline on its creation date.
+        let weights = q_get_all_habit_weights(&conn).unwrap();
+        assert_eq!(weights.len(), 2);
+        assert_eq!((weights[0].habit_id, weights[0].weight), (a, 1.0));
+        assert_eq!(weights[0].effective_from, h.created_at[..10]);
     }
 
     #[test]
     fn get_all_habits_filters_and_orders() {
         let (_d, mut conn) = temp_conn();
-        let a = q_add_habit(&conn, "a", "c").unwrap();
-        let b = q_add_habit(&conn, "b", "c").unwrap();
-        let c = q_add_habit(&conn, "c", "c").unwrap();
-        let d = q_add_habit(&conn, "d", "c").unwrap();
+        let a = q_add_habit(&mut conn, "a", "c").unwrap();
+        let b = q_add_habit(&mut conn, "b", "c").unwrap();
+        let c = q_add_habit(&mut conn, "c", "c").unwrap();
+        let d = q_add_habit(&mut conn, "d", "c").unwrap();
         q_remove_habit(&mut conn, b).unwrap();
         q_set_habit_status(&conn, c, 2).unwrap();
         // Tie on sort_order -> id ASC.
@@ -344,8 +431,8 @@ mod tests {
     #[test]
     fn remove_habit_soft_deletes_habit_and_logs() {
         let (_d, mut conn) = temp_conn();
-        let a = q_add_habit(&conn, "a", "c").unwrap();
-        let b = q_add_habit(&conn, "b", "c").unwrap();
+        let a = q_add_habit(&mut conn, "a", "c").unwrap();
+        let b = q_add_habit(&mut conn, "b", "c").unwrap();
         q_update_habit_log(&conn, a, "2026-01-01", 1).unwrap();
         q_update_habit_log(&conn, b, "2026-01-01", 1).unwrap();
         q_remove_habit(&mut conn, a).unwrap();
@@ -361,7 +448,7 @@ mod tests {
     #[test]
     fn update_habit_log_upserts_and_reactivates() {
         let (_d, mut conn) = temp_conn();
-        let a = q_add_habit(&conn, "a", "c").unwrap();
+        let a = q_add_habit(&mut conn, "a", "c").unwrap();
         q_update_habit_log(&conn, a, "2026-01-01", 1).unwrap();
         q_update_habit_log(&conn, a, "2026-01-01", 2).unwrap();
         let logs = q_get_all_habit_logs(&conn).unwrap();
@@ -387,9 +474,9 @@ mod tests {
     #[test]
     fn reorder_habits_is_zero_based_in_given_order() {
         let (_d, mut conn) = temp_conn();
-        let a = q_add_habit(&conn, "a", "c").unwrap();
-        let b = q_add_habit(&conn, "b", "c").unwrap();
-        let c = q_add_habit(&conn, "c", "c").unwrap();
+        let a = q_add_habit(&mut conn, "a", "c").unwrap();
+        let b = q_add_habit(&mut conn, "b", "c").unwrap();
+        let c = q_add_habit(&mut conn, "c", "c").unwrap();
         q_reorder_habits(&mut conn, &[c, a, b]).unwrap();
         let habits = q_get_all_habits(&conn).unwrap();
         let got: Vec<_> = habits.iter().map(|h| (h.id, h.sort_order)).collect();
@@ -398,14 +485,18 @@ mod tests {
 
     #[test]
     fn archive_and_unarchive_leave_logs() {
-        let (_d, conn) = temp_conn();
-        let a = q_add_habit(&conn, "a", "c").unwrap();
+        let (_d, mut conn) = temp_conn();
+        let a = q_add_habit(&mut conn, "a", "c").unwrap();
         q_update_habit_log(&conn, a, "2026-01-01", 1).unwrap();
         q_set_habit_status(&conn, a, 2).unwrap();
-        assert_eq!(q_get_all_habits(&conn).unwrap()[0].status, 2);
+        let h = &q_get_all_habits(&conn).unwrap()[0];
+        assert_eq!(h.status, 2);
+        // Archiving stamps the date the score stops tracking the habit.
+        assert_eq!(h.archived_at.as_deref().map(str::len), Some(10));
         assert_eq!(q_get_all_habit_logs(&conn).unwrap().len(), 1);
         q_set_habit_status(&conn, a, 1).unwrap();
-        assert_eq!(q_get_all_habits(&conn).unwrap()[0].status, 1);
+        let h = &q_get_all_habits(&conn).unwrap()[0];
+        assert_eq!((h.status, h.archived_at.as_deref()), (1, None));
         assert_eq!(q_get_all_habit_logs(&conn).unwrap().len(), 1);
     }
 
@@ -426,37 +517,51 @@ mod tests {
     }
 
     #[test]
-    fn target_none_is_null_and_details_update() {
-        let (_d, conn) = temp_conn();
-        let a = q_add_habit(&conn, "a", "c").unwrap();
-        q_set_habit_target(&conn, a, Some(3)).unwrap();
-        assert_eq!(q_get_all_habits(&conn).unwrap()[0].target_per_week, Some(3));
-        q_set_habit_target(&conn, a, None).unwrap();
-        let is_null: bool = conn
-            .query_row(
-                "SELECT target_per_week IS NULL FROM habits WHERE id = ?",
-                [a],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(is_null);
-        assert_eq!(q_get_all_habits(&conn).unwrap()[0].target_per_week, None);
+    fn target_round_trips_and_details_update() {
+        let (_d, mut conn) = temp_conn();
+        let a = q_add_habit(&mut conn, "a", "c").unwrap();
+        q_set_habit_target(&conn, a, 3).unwrap();
+        assert_eq!(q_get_all_habits(&conn).unwrap()[0].target_per_week, 3);
+        q_set_habit_target(&conn, a, 7).unwrap();
+        assert_eq!(q_get_all_habits(&conn).unwrap()[0].target_per_week, 7);
         q_update_habit_details(&conn, a, "new", "blue").unwrap();
         let h = &q_get_all_habits(&conn).unwrap()[0];
         assert_eq!((h.name.as_str(), h.color.as_str()), ("new", "blue"));
     }
 
     #[test]
+    fn set_habit_weight_appends_a_step_and_caches_the_latest() {
+        let (_d, mut conn) = temp_conn();
+        let a = q_add_habit(&mut conn, "a", "c").unwrap();
+        q_set_habit_weight(&mut conn, a, 2.0, "2099-03-01").unwrap();
+        q_set_habit_weight(&mut conn, a, 3.0, "2099-06-01").unwrap();
+        // Same date twice: the step is updated, not duplicated.
+        q_set_habit_weight(&mut conn, a, 2.5, "2099-03-01").unwrap();
+
+        let steps: Vec<_> = q_get_all_habit_weights(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.habit_id == a)
+            .map(|s| (s.effective_from, s.weight))
+            .collect();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[1], ("2099-03-01".to_string(), 2.5));
+        assert_eq!(steps[2], ("2099-06-01".to_string(), 3.0));
+        // The cache follows the latest step, not the last write.
+        assert_eq!(q_get_all_habits(&conn).unwrap()[0].weight, 3.0);
+    }
+
+    #[test]
     fn numeric_columns_read_back_whatever_storage() {
-        let (_d, conn) = temp_conn();
-        let a = q_add_habit(&conn, "a", "c").unwrap();
+        let (_d, mut conn) = temp_conn();
+        let a = q_add_habit(&mut conn, "a", "c").unwrap();
         q_update_habit(&conn, a, 3, 7, 50.0).unwrap();
-        q_set_habit_weight(&conn, a, 2.0).unwrap();
+        q_set_habit_weight(&mut conn, a, 2.0, "2099-01-02").unwrap();
         let h = &q_get_all_habits(&conn).unwrap()[0];
         assert_eq!((h.current_streak, h.longest_streak), (3, 7));
         assert_eq!((h.completion_rate, h.weight), (50.0, 2.0));
         q_update_habit(&conn, a, 0, 7, 33.5).unwrap();
-        q_set_habit_weight(&conn, a, 0.25).unwrap();
+        q_set_habit_weight(&mut conn, a, 0.25, "2099-01-03").unwrap();
         let h = &q_get_all_habits(&conn).unwrap()[0];
         assert_eq!((h.completion_rate, h.weight), (33.5, 0.25));
         // Integer storage in a REAL column (e.g. a legacy table without the affinity) still reads as f64.
@@ -479,14 +584,15 @@ mod tests {
 
     #[test]
     fn habit_serializes_with_snake_case_keys() {
-        let (_d, conn) = temp_conn();
-        q_add_habit(&conn, "a", "c").unwrap();
+        let (_d, mut conn) = temp_conn();
+        q_add_habit(&mut conn, "a", "c").unwrap();
         let json = serde_json::to_value(&q_get_all_habits(&conn).unwrap()[0]).unwrap();
         let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(
             keys,
             [
+                "archived_at",
                 "color",
                 "completion_rate",
                 "created_at",
@@ -500,6 +606,12 @@ mod tests {
                 "weight"
             ]
         );
-        assert!(json["target_per_week"].is_null());
+        assert_eq!(json["target_per_week"], 7);
+        assert!(json["archived_at"].is_null());
+
+        let weights = serde_json::to_value(&q_get_all_habit_weights(&conn).unwrap()[0]).unwrap();
+        let mut keys: Vec<_> = weights.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["effective_from", "habit_id", "weight"]);
     }
 }

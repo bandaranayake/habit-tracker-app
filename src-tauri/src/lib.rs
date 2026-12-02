@@ -53,6 +53,7 @@ pub fn run() {
             auth::change_password,
             commands::get_all_habits,
             commands::get_all_habit_logs,
+            commands::get_all_habit_weights,
             commands::add_habit,
             commands::update_habit,
             commands::set_habit_weight,
